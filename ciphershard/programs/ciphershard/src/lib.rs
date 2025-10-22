@@ -19,7 +19,9 @@ pub mod ciphershard {
         vault.threshold = 0;
         vault.total_shards = 0;
         vault.reward_pool = 0;
-        vault.shard_indices = Vec::new(); // New: Initialize empty vector
+        vault.shard_indices = Vec::new();
+        vault.guardian_keys = Vec::new();
+        vault.recovery_active = false; // New: Tracks active recovery
         vault.bump = ctx.bumps.vault;
         msg!("Vault initialized for owner {}", vault.owner);
         Ok(())
@@ -64,39 +66,98 @@ pub mod ciphershard {
             CipherShardError::InvalidShardCount
         );
 
-        // Validate shard indices are unique and valid
         let mut unique_indices = std::collections::HashSet::new();
         for &index in &shard_indices {
             require!(index < vault.total_shards, CipherShardError::InvalidShardIndex);
             require!(unique_indices.insert(index), CipherShardError::DuplicateShardIndex);
         }
 
-        vault.shard_indices = shard_indices.clone();
-
-        // Reallocate space if needed
-        let new_space = 8 + 32 + 8 + 1 + 1 + 8 + 4 + shard_indices.len() + 1 + 8;
+        vault.shard_indices = shard_indices;
+        let new_space = 8 + 32 + 8 + 1 + 1 + 8 + 1 + 4 + (vault.shard_indices.len() * 1) + 4 + (vault.guardian_keys.len() * 32) + 8;
         vault.to_account_info().realloc(new_space, false)?;
-        
-        // Transfer lamports for rent
-        let rent = Rent::get()?;
-        let required_lamports = rent.minimum_balance(new_space);
-        let current_lamports = vault.to_account_info().lamports();
-        
-        if required_lamports > current_lamports {
-            let diff = required_lamports - current_lamports;
-            anchor_lang::system_program::transfer(
-                CpiContext::new(
-                    ctx.accounts.system_program.to_account_info(),
-                    anchor_lang::system_program::Transfer {
-                        from: ctx.accounts.user.to_account_info(),
-                        to: vault.to_account_info(),
-                    },
-                ),
-                diff,
-            )?;
-        }
 
         msg!("Registered {} shard indices", vault.shard_indices.len());
+        Ok(())
+    }
+
+    pub fn stake_shard(
+        ctx: Context<StakeShard>,
+        _vault_seed: String,
+        shard_index: u8,
+    ) -> Result<()> {
+        let vault = &mut ctx.accounts.vault;
+        let guardian_stake = &mut ctx.accounts.guardian_stake;
+        let min_stake = 100_000_000; // 0.1 SOL in lamports
+
+        require!(
+            vault.shard_indices.contains(&shard_index),
+            CipherShardError::InvalidShardIndex
+        );
+        require!(
+            vault.guardian_keys.len() <= shard_index as usize
+                || vault.guardian_keys[shard_index as usize] == Pubkey::default(),
+            CipherShardError::ShardAlreadyClaimed
+        );
+
+        let stake_amount = **guardian_stake.to_account_info().lamports.borrow();
+        require!(stake_amount >= min_stake, CipherShardError::InsufficientStake);
+
+        guardian_stake.vault = vault.key();
+        guardian_stake.guardian = *ctx.accounts.guardian.key;
+        guardian_stake.shard_index = shard_index;
+        guardian_stake.stake_amount = stake_amount;
+        guardian_stake.created_at = Clock::get()?.unix_timestamp;
+        guardian_stake.bump = ctx.bumps.guardian_stake;
+
+        if vault.guardian_keys.len() <= shard_index as usize {
+            vault.guardian_keys.resize(shard_index as usize + 1, Pubkey::default());
+        }
+        vault.guardian_keys[shard_index as usize] = guardian_stake.guardian;
+
+        let new_vault_space = 8 + 32 + 8 + 1 + 1 + 8 + 1 + 1 + 4 + (vault.shard_indices.len() * 1)
+            + 4 + (vault.guardian_keys.len() * 32) + 8;
+        vault.to_account_info().realloc(new_vault_space, false)?;
+
+        msg!(
+            "Guardian {} staked {} lamports for shard index {}",
+            guardian_stake.guardian,
+            stake_amount,
+            shard_index
+        );
+        Ok(())
+    }
+
+    pub fn request_recovery(
+        ctx: Context<RequestRecovery>,
+        _vault_seed: String,
+    ) -> Result<()> {
+        let vault = &mut ctx.accounts.vault;
+        let recovery_request = &mut ctx.accounts.recovery_request;
+
+        // Validate owner and state
+        require_keys_eq!(vault.owner, *ctx.accounts.user.key, CipherShardError::Unauthorized);
+        require!(!vault.recovery_active, CipherShardError::RecoveryAlreadyActive);
+        require!(
+            vault.guardian_keys.iter().filter(|&&key| key != Pubkey::default()).count() >= vault.threshold as usize,
+            CipherShardError::InsufficientGuardians
+        );
+
+        // Initialize recovery request
+        recovery_request.vault = vault.key();
+        recovery_request.requester = *ctx.accounts.user.key;
+        recovery_request.created_at = Clock::get()?.unix_timestamp;
+        recovery_request.status = RecoveryStatus::Pending;
+        recovery_request.bump = ctx.bumps.recovery_request;
+
+        // Mark vault as recovery active
+        vault.recovery_active = true;
+
+        // Reallocate vault for new field
+        let new_vault_space = 8 + 32 + 8 + 1 + 1 + 8 + 1 + 1 + 4 + (vault.shard_indices.len() * 1)
+            + 4 + (vault.guardian_keys.len() * 32) + 8;
+        vault.to_account_info().realloc(new_vault_space, false)?;
+
+        msg!("Recovery requested for vault {} by {}", vault.key(), recovery_request.requester);
         Ok(())
     }
 }
@@ -117,8 +178,11 @@ pub struct InitializeVault<'info> {
               + 1   // total_shards u8
               + 8   // reward_pool u64
               + 1   // bump u8
-              + 4   // Vec<u8> length
-              + 0   // Vec<u8> data (initially empty)
+              + 4   // shard_indices Vec len
+              + 0   // shard_indices data
+              + 4   // guardian_keys Vec len
+              + 0   // guardian_keys data
+              + 1   // recovery_active bool
               + 8,  // padding
         seeds = [b"vault", user.key().as_ref(), vault_seed.as_bytes()],
         bump
@@ -163,8 +227,74 @@ pub struct RegisterShards<'info> {
     pub system_program: Program<'info, System>,
 }
 
+#[derive(Accounts)]
+#[instruction(vault_seed: String, shard_index: u8)]
+pub struct StakeShard<'info> {
+    #[account(
+        mut,
+        seeds = [b"vault", user.key().as_ref(), vault_seed.as_bytes()],
+        bump = vault.bump
+    )]
+    pub vault: Account<'info, Vault>,
+
+    #[account(
+        init,
+        payer = guardian,
+        space = 8   // discriminator
+              + 32  // vault Pubkey
+              + 32  // guardian Pubkey
+              + 1   // shard_index u8
+              + 8   // stake_amount u64
+              + 8   // created_at i64
+              + 1   // bump u8
+              + 8,  // padding
+        seeds = [b"guardian_stake", vault.key().as_ref(), guardian.key().as_ref(), &[shard_index]],
+        bump
+    )]
+    pub guardian_stake: Account<'info, GuardianStake>,
+
+    #[account(mut)]
+    pub guardian: Signer<'info>,
+
+    #[account(mut)]
+    pub user: Signer<'info>,
+
+    pub system_program: Program<'info, System>,
+}
+
+#[derive(Accounts)]
+#[instruction(vault_seed: String)]
+pub struct RequestRecovery<'info> {
+    #[account(
+        mut,
+        seeds = [b"vault", user.key().as_ref(), vault_seed.as_bytes()],
+        bump = vault.bump
+    )]
+    pub vault: Account<'info, Vault>,
+
+    #[account(
+        init,
+        payer = user,
+        space = 8   // discriminator
+              + 32  // vault Pubkey
+              + 32  // requester Pubkey
+              + 8   // created_at i64
+              + 1   // status u8 (enum)
+              + 1   // bump u8
+              + 8,  // padding
+        seeds = [b"recovery_request", vault.key().as_ref(), user.key().as_ref()],
+        bump
+    )]
+    pub recovery_request: Account<'info, RecoveryRequest>,
+
+    #[account(mut)]
+    pub user: Signer<'info>,
+
+    pub system_program: Program<'info, System>,
+}
+
 // -----------------------------------------------------------------------------
-// 4. Vault data structure
+// 4. Data structures
 // -----------------------------------------------------------------------------
 #[account]
 pub struct Vault {
@@ -174,7 +304,35 @@ pub struct Vault {
     pub total_shards: u8,
     pub reward_pool: u64,
     pub shard_indices: Vec<u8>,
+    pub guardian_keys: Vec<Pubkey>,
+    pub recovery_active: bool, // New: Tracks if recovery is active
     pub bump: u8,
+}
+
+#[account]
+pub struct GuardianStake {
+    pub vault: Pubkey,
+    pub guardian: Pubkey,
+    pub shard_index: u8,
+    pub stake_amount: u64,
+    pub created_at: i64,
+    pub bump: u8,
+}
+
+#[account]
+pub struct RecoveryRequest {
+    pub vault: Pubkey,         // Associated vault
+    pub requester: Pubkey,     // Who requested recovery
+    pub created_at: i64,       // Timestamp
+    pub status: RecoveryStatus, // Recovery status
+    pub bump: u8,              // PDA bump
+}
+
+#[derive(AnchorSerialize, AnchorDeserialize, Clone, PartialEq)]
+pub enum RecoveryStatus {
+    Pending,
+    Completed,
+    Failed,
 }
 
 // -----------------------------------------------------------------------------
@@ -198,4 +356,12 @@ pub enum CipherShardError {
     InvalidShardIndex,
     #[msg("Duplicate shard index")]
     DuplicateShardIndex,
+    #[msg("Shard already claimed")]
+    ShardAlreadyClaimed,
+    #[msg("Insufficient stake amount")]
+    InsufficientStake,
+    #[msg("Recovery already active")]
+    RecoveryAlreadyActive,
+    #[msg("Insufficient guardians assigned")]
+    InsufficientGuardians,
 }

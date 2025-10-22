@@ -12,7 +12,7 @@ ciphershard = "DANszA46TQNdWJhhFbUHNFmMXknKk6PDoqfPej2fVptW"
 url = "https://api.apr.dev"
 
 [provider]
-cluster = "devnet"
+cluster = "localnet"
 wallet = "~/cipherguard-keypair.json"
 
 [scripts]
