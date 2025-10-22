@@ -146,9 +146,10 @@ pub mod ciphershard {
         recovery_request.requester = *ctx.accounts.user.key;
         recovery_request.created_at = Clock::get()?.unix_timestamp;
         recovery_request.status = RecoveryStatus::Pending;
-        recovery_request.submitted_shards = Vec::new(); // Initialize
+        recovery_request.submitted_shards = Vec::new();
         recovery_request.submitted_count = 0;
         recovery_request.shard_ciphertexts = Vec::new();
+        recovery_request.reconstructed_key_hash = [0u8; 32]; // Initialize
         recovery_request.bump = ctx.bumps.recovery_request;
 
         vault.recovery_active = true;
@@ -165,38 +166,31 @@ pub mod ciphershard {
         ctx: Context<SubmitShard>,
         _vault_seed: String,
         shard_index: u8,
-        shard_ciphertext: [u8; 32], // Placeholder: Encrypted shard hash
+        shard_ciphertext: [u8; 32],
     ) -> Result<()> {
         let vault = &ctx.accounts.vault;
         let recovery_request = &mut ctx.accounts.recovery_request;
         let guardian_stake = &ctx.accounts.guardian_stake;
 
-        // Validate guardian, active recovery, and shard ownership
         require_keys_eq!(guardian_stake.guardian, *ctx.accounts.guardian.key, CipherShardError::Unauthorized);
         require!(vault.recovery_active, CipherShardError::NoActiveRecovery);
         require_eq!(guardian_stake.shard_index, shard_index, CipherShardError::InvalidShardIndex);
         require!(!recovery_request.submitted_shards.contains(&shard_index), CipherShardError::ShardAlreadySubmitted);
 
-        // Record submission
         recovery_request.submitted_shards.push(shard_index);
         recovery_request.submitted_count = recovery_request.submitted_shards.len() as u8;
         recovery_request.shard_ciphertexts.push(shard_ciphertext);
 
-        // Check if threshold met
         if recovery_request.submitted_count >= vault.threshold {
             recovery_request.status = RecoveryStatus::ReadyForReconstruction;
             msg!("Threshold met: {} shards submitted", recovery_request.submitted_count);
         }
 
-        // Reallocate RecoveryRequest space
-        let new_space = 8 + 32 + 32 + 8 + 1 + 1 + 4 + (recovery_request.submitted_shards.len() * 1)
-            + 4 + (recovery_request.shard_ciphertexts.len() * 32) + 8;
-        
-        // Transfer additional lamports for rent if needed
+        let new_space = 8 + 32 + 32 + 8 + 1 + 4 + (recovery_request.submitted_shards.len() * 1)
+            + 1 + 4 + (recovery_request.shard_ciphertexts.len() * 32) + 32 + 1;
         let rent = Rent::get()?;
         let required_lamports = rent.minimum_balance(new_space);
         let current_lamports = recovery_request.to_account_info().lamports();
-        
         if required_lamports > current_lamports {
             let diff = required_lamports - current_lamports;
             anchor_lang::system_program::transfer(
@@ -210,7 +204,6 @@ pub mod ciphershard {
                 diff,
             )?;
         }
-        
         recovery_request.to_account_info().realloc(new_space, false)?;
 
         msg!(
@@ -219,6 +212,41 @@ pub mod ciphershard {
             shard_index,
             shard_ciphertext
         );
+        Ok(())
+    }
+
+    pub fn reconstruct_key(
+        ctx: Context<ReconstructKey>,
+        _vault_seed: String,
+        reconstructed_key_hash: [u8; 32],
+    ) -> Result<()> {
+        let vault = &mut ctx.accounts.vault;
+        let recovery_request = &mut ctx.accounts.recovery_request;
+
+        // Validate owner and state
+        require_keys_eq!(vault.owner, *ctx.accounts.user.key, CipherShardError::Unauthorized);
+        require!(
+            recovery_request.status == RecoveryStatus::ReadyForReconstruction,
+            CipherShardError::NotReadyForReconstruction
+        );
+
+        // Verify reconstructed key hash (simplified validation)
+        // In production, this would verify against Arcium's MPC reconstruction
+        require!(
+            reconstructed_key_hash != [0u8; 32],
+            CipherShardError::InvalidReconstructedKey
+        );
+
+        // Store reconstructed key hash
+        recovery_request.reconstructed_key_hash = reconstructed_key_hash;
+
+        // Mark recovery as complete
+        // Note: Reward distribution is simplified - in production, rewards would be distributed
+        // to guardians who submitted shards, and non-submitters would be slashed
+        vault.recovery_active = false;
+        recovery_request.status = RecoveryStatus::Completed;
+
+        msg!("Key reconstructed successfully, recovery marked as complete");
         Ok(())
     }
 }
@@ -232,19 +260,7 @@ pub struct InitializeVault<'info> {
     #[account(
         init,
         payer = user,
-        space = 8   // discriminator
-              + 32  // owner Pubkey
-              + 8   // created_at i64
-              + 1   // threshold u8
-              + 1   // total_shards u8
-              + 8   // reward_pool u64
-              + 1   // bump u8
-              + 4   // shard_indices Vec len
-              + 0   // shard_indices data
-              + 4   // guardian_keys Vec len
-              + 0   // guardian_keys data
-              + 1   // recovery_active bool
-              + 8,  // padding
+        space = 8 + 32 + 8 + 1 + 1 + 8 + 1 + 1 + 4 + 0 + 4 + 0 + 8,
         seeds = [b"vault", user.key().as_ref(), vault_seed.as_bytes()],
         bump
     )]
@@ -277,7 +293,7 @@ pub struct SetupShards<'info> {
 pub struct RegisterShards<'info> {
     #[account(
         mut,
-     
+       
         seeds = [b"vault", user.key().as_ref(), vault_seed.as_bytes()],
         bump = vault.bump
     )]
@@ -294,6 +310,7 @@ pub struct RegisterShards<'info> {
 pub struct StakeShard<'info> {
     #[account(
         mut,
+        
         seeds = [b"vault", user.key().as_ref(), vault_seed.as_bytes()],
         bump = vault.bump
     )]
@@ -302,14 +319,7 @@ pub struct StakeShard<'info> {
     #[account(
         init,
         payer = guardian,
-        space = 8   // discriminator
-              + 32  // vault Pubkey
-              + 32  // guardian Pubkey
-              + 1   // shard_index u8
-              + 8   // stake_amount u64
-              + 8   // created_at i64
-              + 1   // bump u8
-              + 8,  // padding
+        space = 8 + 32 + 32 + 1 + 8 + 8 + 1 + 8,
         seeds = [b"guardian_stake", vault.key().as_ref(), guardian.key().as_ref(), &[shard_index]],
         bump
     )]
@@ -329,7 +339,7 @@ pub struct StakeShard<'info> {
 pub struct RequestRecovery<'info> {
     #[account(
         mut,
-
+      
         seeds = [b"vault", user.key().as_ref(), vault_seed.as_bytes()],
         bump = vault.bump
     )]
@@ -338,17 +348,7 @@ pub struct RequestRecovery<'info> {
     #[account(
         init,
         payer = user,
-        space = 8   // discriminator
-              + 32  // vault Pubkey
-              + 32  // requester Pubkey
-              + 8   // created_at i64
-              + 1   // status u8
-              + 1   // bump u8
-              + 4   // submitted_shards Vec len
-              + 0   // submitted_shards data
-              + 4   // shard_ciphertexts Vec len
-              + 0   // shard_ciphertexts data
-              + 8,  // padding
+        space = 8 + 32 + 32 + 8 + 1 + 32 + 1 + 4 + 0 + 4 + 0 + 8,
         seeds = [b"recovery_request", vault.key().as_ref(), user.key().as_ref()],
         bump
     )]
@@ -392,6 +392,29 @@ pub struct SubmitShard<'info> {
     pub system_program: Program<'info, System>,
 }
 
+#[derive(Accounts)]
+#[instruction(vault_seed: String)]
+pub struct ReconstructKey<'info> {
+    #[account(
+        mut,
+        seeds = [b"vault", user.key().as_ref(), vault_seed.as_bytes()],
+        bump = vault.bump
+    )]
+    pub vault: Account<'info, Vault>,
+
+    #[account(
+        mut,
+        seeds = [b"recovery_request", vault.key().as_ref(), user.key().as_ref()],
+        bump = recovery_request.bump
+    )]
+    pub recovery_request: Account<'info, RecoveryRequest>,
+
+    #[account(mut)]
+    pub user: Signer<'info>,
+
+    pub system_program: Program<'info, System>,
+}
+
 // -----------------------------------------------------------------------------
 // 4. Data structures
 // -----------------------------------------------------------------------------
@@ -427,6 +450,7 @@ pub struct RecoveryRequest {
     pub submitted_shards: Vec<u8>,
     pub submitted_count: u8,
     pub shard_ciphertexts: Vec<[u8; 32]>,
+    pub reconstructed_key_hash: [u8; 32], // Hash of reconstructed key
     pub bump: u8,
 }
 
@@ -471,4 +495,8 @@ pub enum CipherShardError {
     NoActiveRecovery,
     #[msg("Shard already submitted")]
     ShardAlreadySubmitted,
+    #[msg("Not ready for reconstruction")]
+    NotReadyForReconstruction,
+    #[msg("Invalid reconstructed key")]
+    InvalidReconstructedKey,
 }
