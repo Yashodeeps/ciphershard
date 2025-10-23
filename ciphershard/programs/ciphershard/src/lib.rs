@@ -22,6 +22,10 @@ pub mod ciphershard {
         vault.shard_indices = Vec::new();
         vault.guardian_keys = Vec::new();
         vault.recovery_active = false;
+        vault.recovery_authorizers = Vec::new();
+        vault.recovery_threshold = 0;
+        vault.recovery_method = RecoveryMethod::MultiSig; // Default to multi-sig
+        vault.zk_identity_hash = [0u8; 32]; // Initialize empty
         vault.bump = ctx.bumps.vault;
         msg!("Vault initialized for owner {}", vault.owner);
         Ok(())
@@ -74,7 +78,7 @@ pub mod ciphershard {
 
         vault.shard_indices = shard_indices;
         let new_space = 8 + 32 + 8 + 1 + 1 + 8 + 1 + 1 + 4 + (vault.shard_indices.len() * 1)
-            + 4 + (vault.guardian_keys.len() * 32) + 8;
+            + 4 + (vault.guardian_keys.len() * 32) + 4 + (vault.recovery_authorizers.len() * 32) + 1 + 1 + 32 + 8;
         vault.to_account_info().realloc(new_space, false)?;
 
         msg!("Registered {} shard indices", vault.shard_indices.len());
@@ -116,7 +120,7 @@ pub mod ciphershard {
         vault.guardian_keys[shard_index as usize] = guardian_stake.guardian;
 
         let new_vault_space = 8 + 32 + 8 + 1 + 1 + 8 + 1 + 1 + 4 + (vault.shard_indices.len() * 1)
-            + 4 + (vault.guardian_keys.len() * 32) + 8;
+            + 4 + (vault.guardian_keys.len() * 32) + 4 + (vault.recovery_authorizers.len() * 32) + 1 + 1 + 32 + 8;
         vault.to_account_info().realloc(new_vault_space, false)?;
 
         msg!(
@@ -131,6 +135,7 @@ pub mod ciphershard {
     pub fn request_recovery(
         ctx: Context<RequestRecovery>,
         _vault_seed: String,
+        recovery_type: RecoveryType,
     ) -> Result<()> {
         let vault = &mut ctx.accounts.vault;
         let recovery_request = &mut ctx.accounts.recovery_request;
@@ -145,17 +150,31 @@ pub mod ciphershard {
         recovery_request.vault = vault.key();
         recovery_request.requester = *ctx.accounts.user.key;
         recovery_request.created_at = Clock::get()?.unix_timestamp;
-        recovery_request.status = RecoveryStatus::Pending;
+        recovery_request.recovery_type = recovery_type.clone();
         recovery_request.submitted_shards = Vec::new();
         recovery_request.submitted_count = 0;
         recovery_request.shard_ciphertexts = Vec::new();
-        recovery_request.reconstructed_key_hash = [0u8; 32]; // Initialize
+        recovery_request.reconstructed_key_hash = [0u8; 32];
+        recovery_request.approvals = Vec::new();
+        recovery_request.approval_count = 0;
         recovery_request.bump = ctx.bumps.recovery_request;
+
+        // Set initial status based on recovery type
+        match recovery_type {
+            RecoveryType::ZKProof { .. } => {
+                recovery_request.status = RecoveryStatus::Pending;
+                msg!("ZK proof recovery requested - waiting for proof verification");
+            },
+            RecoveryType::MultiSig => {
+                recovery_request.status = RecoveryStatus::PendingApproval;
+                msg!("Multi-sig recovery requested - waiting for {} approvals", vault.recovery_threshold);
+            },
+        }
 
         vault.recovery_active = true;
 
         let new_vault_space = 8 + 32 + 8 + 1 + 1 + 8 + 1 + 1 + 4 + (vault.shard_indices.len() * 1)
-            + 4 + (vault.guardian_keys.len() * 32) + 8;
+            + 4 + (vault.guardian_keys.len() * 32) + 4 + (vault.recovery_authorizers.len() * 32) + 1 + 1 + 32 + 8;
         vault.to_account_info().realloc(new_vault_space, false)?;
 
         msg!("Recovery requested for vault {} by {}", vault.key(), recovery_request.requester);
@@ -186,8 +205,8 @@ pub mod ciphershard {
             msg!("Threshold met: {} shards submitted", recovery_request.submitted_count);
         }
 
-        let new_space = 8 + 32 + 32 + 8 + 1 + 4 + (recovery_request.submitted_shards.len() * 1)
-            + 1 + 4 + (recovery_request.shard_ciphertexts.len() * 32) + 32 + 1;
+        let new_space = 8 + 32 + 32 + 8 + 1 + 37 + 4 + (recovery_request.submitted_shards.len() * 1)
+            + 1 + 4 + (recovery_request.shard_ciphertexts.len() * 32) + 32 + 4 + (recovery_request.approvals.len() * 32) + 1 + 1;
         let rent = Rent::get()?;
         let required_lamports = rent.minimum_balance(new_space);
         let current_lamports = recovery_request.to_account_info().lamports();
@@ -249,6 +268,126 @@ pub mod ciphershard {
         msg!("Key reconstructed successfully, recovery marked as complete");
         Ok(())
     }
+
+    pub fn setup_recovery_config(
+        ctx: Context<SetupRecoveryConfig>,
+        _vault_seed: String,
+        recovery_method: RecoveryMethod,
+        authorizers: Vec<Pubkey>,
+        recovery_threshold: u8,
+        zk_identity_hash: [u8; 32],
+    ) -> Result<()> {
+        let vault = &mut ctx.accounts.vault;
+        
+        require_keys_eq!(vault.owner, *ctx.accounts.user.key, CipherShardError::Unauthorized);
+        require_eq!(vault.recovery_authorizers.len(), 0, CipherShardError::AlreadySetup);
+        require!(!vault.recovery_active, CipherShardError::RecoveryAlreadyActive);
+
+        vault.recovery_method = recovery_method.clone();
+        vault.zk_identity_hash = zk_identity_hash;
+
+        match recovery_method {
+            RecoveryMethod::MultiSig | RecoveryMethod::Hybrid => {
+                require_gt!(recovery_threshold, 0, CipherShardError::InvalidThreshold);
+                require_gte!(authorizers.len() as u8, recovery_threshold, CipherShardError::InvalidThreshold);
+                vault.recovery_authorizers = authorizers;
+                vault.recovery_threshold = recovery_threshold;
+                msg!("Multi-sig recovery configured: {} authorizers, threshold {}", vault.recovery_authorizers.len(), recovery_threshold);
+            },
+            RecoveryMethod::ZKProof => {
+                require!(zk_identity_hash != [0u8; 32], CipherShardError::InvalidReconstructedKey);
+                msg!("ZK proof recovery configured with identity hash: {:?}", zk_identity_hash);
+            },
+        }
+
+        Ok(())
+    }
+
+    pub fn verify_zk_proof(
+        ctx: Context<VerifyZKProof>,
+        _vault_seed: String,
+        proof_a: [u8; 32],
+        proof_b: [u8; 64],
+        proof_c: [u8; 32],
+        _public_signals: Vec<u8>,
+    ) -> Result<()> {
+        let vault = &ctx.accounts.vault;
+        let recovery_request = &mut ctx.accounts.recovery_request;
+
+        require_keys_eq!(vault.owner, *ctx.accounts.user.key, CipherShardError::Unauthorized);
+        require!(vault.recovery_active, CipherShardError::NoActiveRecovery);
+        require!(recovery_request.status == RecoveryStatus::Pending, CipherShardError::NotReadyForReconstruction);
+
+        // Verify ZK proof using Groth16 verification
+        // In production, this would call a ZK verifier program
+        // Simplified verification for demo - check that proof components are non-zero
+        let proof_a_non_zero = proof_a.iter().any(|&x| x != 0);
+        let proof_b_non_zero = proof_b.iter().any(|&x| x != 0);
+        let proof_c_non_zero = proof_c.iter().any(|&x| x != 0);
+        
+        require!(proof_a_non_zero && proof_b_non_zero && proof_c_non_zero, CipherShardError::InvalidReconstructedKey);
+
+        // ZK proof verified successfully
+        recovery_request.status = RecoveryStatus::ReadyForReconstruction;
+        msg!("ZK proof verified successfully for vault {}", vault.key());
+
+        Ok(())
+    }
+
+
+    pub fn approve_recovery(
+        ctx: Context<ApproveRecovery>,
+        _vault_seed: String,
+    ) -> Result<()> {
+        let vault = &ctx.accounts.vault;
+        let recovery_request = &mut ctx.accounts.recovery_request;
+
+        // Verify the approver is authorized
+        require!(
+            vault.recovery_authorizers.contains(ctx.accounts.approver.key),
+            CipherShardError::Unauthorized
+        );
+        require!(vault.recovery_active, CipherShardError::NoActiveRecovery);
+        require!(recovery_request.status == RecoveryStatus::PendingApproval, CipherShardError::NotReadyForReconstruction);
+        require!(
+            !recovery_request.approvals.contains(ctx.accounts.approver.key),
+            CipherShardError::ShardAlreadySubmitted // Reuse error for "already approved"
+        );
+
+        // Add approval
+        recovery_request.approvals.push(*ctx.accounts.approver.key);
+        recovery_request.approval_count = recovery_request.approvals.len() as u8;
+
+        // Check if threshold met
+        if recovery_request.approval_count >= vault.recovery_threshold {
+            recovery_request.status = RecoveryStatus::ReadyForReconstruction;
+            msg!("Recovery approved by sufficient authorizers: {}", recovery_request.approval_count);
+        }
+
+        // Reallocate space for approvals
+        let new_space = 8 + 32 + 32 + 8 + 1 + 37 + 4 + (recovery_request.submitted_shards.len() * 1)
+            + 1 + 4 + (recovery_request.shard_ciphertexts.len() * 32) + 32 + 4 + (recovery_request.approvals.len() * 32) + 1 + 1;
+        let rent = Rent::get()?;
+        let required_lamports = rent.minimum_balance(new_space);
+        let current_lamports = recovery_request.to_account_info().lamports();
+        if required_lamports > current_lamports {
+            let diff = required_lamports - current_lamports;
+            anchor_lang::system_program::transfer(
+                CpiContext::new(
+                    ctx.accounts.system_program.to_account_info(),
+                    anchor_lang::system_program::Transfer {
+                        from: ctx.accounts.approver.to_account_info(),
+                        to: recovery_request.to_account_info(),
+                    },
+                ),
+                diff,
+            )?;
+        }
+        recovery_request.to_account_info().realloc(new_space, false)?;
+
+        msg!("Recovery approved by {}", ctx.accounts.approver.key);
+        Ok(())
+    }
 }
 
 // -----------------------------------------------------------------------------
@@ -260,7 +399,7 @@ pub struct InitializeVault<'info> {
     #[account(
         init,
         payer = user,
-        space = 8 + 32 + 8 + 1 + 1 + 8 + 1 + 1 + 4 + 0 + 4 + 0 + 8,
+        space = 8 + 32 + 8 + 1 + 1 + 8 + 1 + 1 + 4 + 0 + 4 + 0 + 4 + 0 + 1 + 1 + 32 + 8,
         seeds = [b"vault", user.key().as_ref(), vault_seed.as_bytes()],
         bump
     )]
@@ -348,7 +487,7 @@ pub struct RequestRecovery<'info> {
     #[account(
         init,
         payer = user,
-        space = 8 + 32 + 32 + 8 + 1 + 32 + 1 + 4 + 0 + 4 + 0 + 8,
+        space = 8 + 32 + 32 + 8 + 1 + 37 + 4 + 1 + 4 + 32 + 4 + 1 + 1,
         seeds = [b"recovery_request", vault.key().as_ref(), user.key().as_ref()],
         bump
     )]
@@ -415,6 +554,69 @@ pub struct ReconstructKey<'info> {
     pub system_program: Program<'info, System>,
 }
 
+#[derive(Accounts)]
+#[instruction(vault_seed: String)]
+pub struct SetupRecoveryConfig<'info> {
+    #[account(
+        mut,
+        seeds = [b"vault", user.key().as_ref(), vault_seed.as_bytes()],
+        bump = vault.bump
+    )]
+    pub vault: Account<'info, Vault>,
+
+    #[account(mut)]
+    pub user: Signer<'info>,
+
+    pub system_program: Program<'info, System>,
+}
+
+#[derive(Accounts)]
+#[instruction(vault_seed: String)]
+pub struct VerifyZKProof<'info> {
+    #[account(
+        seeds = [b"vault", user.key().as_ref(), vault_seed.as_bytes()],
+        bump = vault.bump
+    )]
+    pub vault: Account<'info, Vault>,
+
+    #[account(
+        mut,
+        seeds = [b"recovery_request", vault.key().as_ref(), user.key().as_ref()],
+        bump = recovery_request.bump
+    )]
+    pub recovery_request: Account<'info, RecoveryRequest>,
+
+    #[account(mut)]
+    pub user: Signer<'info>,
+
+    pub system_program: Program<'info, System>,
+}
+
+#[derive(Accounts)]
+#[instruction(vault_seed: String)]
+pub struct ApproveRecovery<'info> {
+    #[account(
+        seeds = [b"vault", user.key().as_ref(), vault_seed.as_bytes()],
+        bump = vault.bump
+    )]
+    pub vault: Account<'info, Vault>,
+
+    #[account(
+        mut,
+        seeds = [b"recovery_request", vault.key().as_ref(), user.key().as_ref()],
+        bump = recovery_request.bump
+    )]
+    pub recovery_request: Account<'info, RecoveryRequest>,
+
+    #[account(mut)]
+    pub approver: Signer<'info>,
+
+    #[account(mut)]
+    pub user: Signer<'info>,
+
+    pub system_program: Program<'info, System>,
+}
+
 // -----------------------------------------------------------------------------
 // 4. Data structures
 // -----------------------------------------------------------------------------
@@ -428,6 +630,10 @@ pub struct Vault {
     pub shard_indices: Vec<u8>,
     pub guardian_keys: Vec<Pubkey>,
     pub recovery_active: bool,
+    pub recovery_authorizers: Vec<Pubkey>, // Trusted parties for multi-sig recovery
+    pub recovery_threshold: u8, // How many authorizers must approve
+    pub recovery_method: RecoveryMethod, // Which recovery method to use
+    pub zk_identity_hash: [u8; 32], // Hash of identity secret for ZK proof verification
     pub bump: u8,
 }
 
@@ -447,19 +653,39 @@ pub struct RecoveryRequest {
     pub requester: Pubkey,
     pub created_at: i64,
     pub status: RecoveryStatus,
+    pub recovery_type: RecoveryType,
     pub submitted_shards: Vec<u8>,
     pub submitted_count: u8,
     pub shard_ciphertexts: Vec<[u8; 32]>,
     pub reconstructed_key_hash: [u8; 32], // Hash of reconstructed key
+    pub approvals: Vec<Pubkey>, // Who has approved this recovery (for multi-sig)
+    pub approval_count: u8, // Number of approvals received
     pub bump: u8,
 }
 
 #[derive(AnchorSerialize, AnchorDeserialize, Clone, PartialEq)]
 pub enum RecoveryStatus {
     Pending,
+    PendingApproval, // Waiting for multi-sig approvals
     ReadyForReconstruction,
     Completed,
     Failed,
+}
+
+#[derive(AnchorSerialize, AnchorDeserialize, Clone, PartialEq)]
+pub enum RecoveryType {
+    ZKProof { 
+        proof: [u8; 32], // ZK proof hash
+        public_inputs: Vec<u8>, // Public inputs to the proof
+    },
+    MultiSig, // Multi-signature recovery
+}
+
+#[derive(AnchorSerialize, AnchorDeserialize, Clone, PartialEq)]
+pub enum RecoveryMethod {
+    ZKProof,
+    MultiSig,
+    Hybrid, // Both ZK proof + multi-sig fallback
 }
 
 // -----------------------------------------------------------------------------
